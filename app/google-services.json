@@ -1,0 +1,28 @@
+{
+  "project_info": {
+    "project_number": "758392294674",
+    "project_id": "pourcount-77d06",
+    "storage_bucket": "pourcount-77d06.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:758392294674:android:2a98001ed47e16f01f77cb",
+        "android_client_info": {
+          "package_name": "com.pourcount.app"
+        }
+      },
+      "api_key": [
+        {
+          "current_key": "AIzaSyDxDQ-tX4lPyodExU-emN2cx1U4Abn6zi4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,0 +1,11 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // PourCount signs users in anonymously. This permits app users to share
+    // profiles while rejecting unauthenticated requests. Any app user can edit
+    // this shared collection; use stronger identity-based rules if needed.
+    match /liquorProfiles/{profileId} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}

@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -40,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,11 +48,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.platform.LocalContext
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -80,11 +83,82 @@ private data class LiquorProfile(
     val shotWeightG: Double
 )
 
-private data class Calculation(
-    val liquorG: Double,
-    val shots: Double,
-    val percent: Double
-)
+private data class Calculation(val liquorG: Double, val shots: Double, val percent: Double)
+
+/** Keeps local cache for offline startup and synchronizes the shared profile collection. */
+private class SharedProfileSync(context: Context) {
+    private val appContext = context.applicationContext
+    private val auth = FirebaseAuth.getInstance()
+    private val profiles = FirebaseFirestore.getInstance().collection("liquorProfiles")
+    private var registration: ListenerRegistration? = null
+    private var stopped = false
+
+    fun start(onProfiles: (List<LiquorProfile>) -> Unit, onError: (String) -> Unit) {
+        auth.signInAnonymously()
+            .addOnSuccessListener {
+                if (stopped) return@addOnSuccessListener
+                registration = profiles.addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        onError("Cloud sync unavailable: ${error.localizedMessage ?: "check Firebase setup"}")
+                        return@addSnapshotListener
+                    }
+                    if (snapshot == null) return@addSnapshotListener
+
+                    val remote = snapshot.documents.mapNotNull { doc ->
+                        val name = doc.getString("name") ?: return@mapNotNull null
+                        val full = doc.getDouble("fullWeightG") ?: return@mapNotNull null
+                        val empty = doc.getDouble("emptyWeightG") ?: return@mapNotNull null
+                        val shot = doc.getDouble("shotWeightG") ?: return@mapNotNull null
+                        LiquorProfile(doc.id, name, full, empty, shot)
+                    }.sortedBy { it.name.lowercase(Locale.ROOT) }
+
+                    val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    val isFirstServerSnapshot = !snapshot.metadata.isFromCache &&
+                        !prefs.getBoolean(KEY_MIGRATION_DONE, false)
+                    if (isFirstServerSnapshot) {
+                        prefs.edit().putBoolean(KEY_MIGRATION_DONE, true).apply()
+                        if (remote.isEmpty()) {
+                            val local = loadProfiles(appContext)
+                            if (local.isNotEmpty()) {
+                                local.forEach { save(it) }
+                                onProfiles(local)
+                                return@addSnapshotListener
+                            }
+                        }
+                    }
+                    saveProfiles(appContext, remote)
+                    onProfiles(remote)
+                }
+            }
+            .addOnFailureListener { error ->
+                onError("Could not connect to Firebase: ${error.localizedMessage ?: "check network/auth settings"}")
+            }
+    }
+
+    fun save(profile: LiquorProfile, onError: (String) -> Unit = {}) {
+        val data = mapOf(
+            "name" to profile.name,
+            "fullWeightG" to profile.fullWeightG,
+            "emptyWeightG" to profile.emptyWeightG,
+            "shotWeightG" to profile.shotWeightG
+        )
+        profiles.document(profile.id).set(data).addOnFailureListener {
+            onError("Profile could not sync: ${it.localizedMessage ?: "check Firestore rules"}")
+        }
+    }
+
+    fun delete(profile: LiquorProfile, onError: (String) -> Unit = {}) {
+        profiles.document(profile.id).delete().addOnFailureListener {
+            onError("Delete could not sync: ${it.localizedMessage ?: "check Firestore rules"}")
+        }
+    }
+
+    fun stop() {
+        stopped = true
+        registration?.remove()
+        registration = null
+    }
+}
 
 @Composable
 private fun PourCountApp() {
@@ -97,28 +171,41 @@ private fun PourCountApp() {
     var editorProfile by remember { mutableStateOf<LiquorProfile?>(null) }
     var showEditor by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<LiquorProfile?>(null) }
+    var syncMessage by remember { mutableStateOf("Connecting to shared profiles…") }
 
+    DisposableEffect(context) {
+        val sync = SharedProfileSync(context)
+        sync.start(
+            onProfiles = { incoming ->
+                profiles = incoming
+                syncMessage = "Profiles sync across devices"
+            },
+            onError = { syncMessage = it }
+        )
+        onDispose { sync.stop() }
+    }
     LaunchedEffect(profiles) { saveProfiles(context, profiles) }
+
     val selected = profiles.firstOrNull { it.id == selectedId }
     val matches = profiles.filter { it.name.contains(search.trim(), ignoreCase = true) }
     val currentG = parseNumber(currentWeight)?.let { it * if (unit == "kg") 1000.0 else 1.0 }
     val calculation = selected?.let { profile ->
         currentG?.takeIf { it >= profile.emptyWeightG && it <= profile.fullWeightG }?.let { weight ->
             val liquor = weight - profile.emptyWeightG
-            Calculation(liquor, liquor / profile.shotWeightG, (liquor / (profile.fullWeightG - profile.emptyWeightG)) * 100.0)
+            Calculation(liquor, liquor / profile.shotWeightG, liquor / (profile.fullWeightG - profile.emptyWeightG) * 100.0)
         }
     }
     val inputError = when {
         currentWeight.isBlank() -> null
-        parseNumber(currentWeight) == null -> "Enter a valid weight using digits, a decimal point, or a decimal comma."
+        parseNumber(currentWeight) == null -> "Enter a valid weight using digits and a decimal separator."
         selected != null && currentG!! < selected.emptyWeightG -> "Current weight cannot be below the empty bottle weight (${formatWeight(selected.emptyWeightG)} g)."
         selected != null && currentG!! > selected.fullWeightG -> "Current weight cannot exceed the full bottle weight (${formatWeight(selected.fullWeightG)} g)."
         else -> null
     }
 
     MaterialTheme(colorScheme = darkColorScheme(primary = Gold, background = Ink, surface = Panel, onPrimary = Ink, onBackground = Paper, onSurface = Paper)) {
-        Surface(modifier = Modifier.fillMaxSize(), color = Ink) {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Surface(Modifier.fillMaxSize(), color = Ink) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column {
                         Text("POURCOUNT", color = Gold, fontSize = 23.sp, fontWeight = FontWeight.Black, letterSpacing = 2.sp)
@@ -126,85 +213,54 @@ private fun PourCountApp() {
                     }
                     Icon(Icons.Default.LocalBar, contentDescription = null, tint = Gold, modifier = Modifier.size(28.dp))
                 }
-
-                SectionTitle("CALCULATOR")
-                OutlinedTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Search saved liquor types") },
-                    placeholder = { Text("e.g. Smirnoff Vodka") },
-                    singleLine = true
-                )
+                Text(syncMessage, color = if (syncMessage.startsWith("Profiles sync")) Muted else Gold, fontSize = 11.sp)
+                SectionTitle("SAVED LIQUOR TYPES")
+                OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), label = { Text("Search saved liquor types") }, placeholder = { Text("e.g. Smirnoff Vodka") }, singleLine = true)
                 when {
                     profiles.isEmpty() -> Text("No saved liquor types yet. Add a profile to get started.", color = Muted)
-                    matches.isEmpty() -> Text("No saved liquor types match ‘$search’.", color = Muted)
+                    matches.isEmpty() -> Text("No saved liquor types match ‘$search’. ", color = Muted)
                     else -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         matches.forEach { profile ->
-                            Card(
-                                modifier = Modifier.fillMaxWidth().clickable {
-                                    selectedId = profile.id
-                                    currentWeight = ""
-                                },
-                                colors = CardDefaults.cardColors(containerColor = if (selectedId == profile.id) Color(0xFF302A20) else Panel),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Row(Modifier.fillMaxWidth().padding(13.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(profile.name, color = Paper, fontWeight = FontWeight.SemiBold)
-                                        Text("Full ${formatWeight(profile.fullWeightG)} g  ·  Empty ${formatWeight(profile.emptyWeightG)} g  ·  Shot ${formatWeight(profile.shotWeightG)} g", color = Muted, fontSize = 11.sp)
-                                    }
-                                    if (selectedId == profile.id) Text("SELECTED", color = Gold, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            Card(Modifier.fillMaxWidth().clickable { selectedId = profile.id; currentWeight = "" }, colors = CardDefaults.cardColors(containerColor = if (selectedId == profile.id) Color(0xFF302A20) else Panel), shape = RoundedCornerShape(12.dp)) {
+                                Column(Modifier.fillMaxWidth().padding(13.dp)) {
+                                    Text(profile.name, color = Paper, fontWeight = FontWeight.SemiBold)
+                                    Text("Full ${formatWeight(profile.fullWeightG)} g · Empty ${formatWeight(profile.emptyWeightG)} g · Shot ${formatWeight(profile.shotWeightG)} g", color = Muted, fontSize = 11.sp)
                                 }
                             }
                         }
                     }
                 }
-
-                Button(
-                    onClick = { editorProfile = null; showEditor = true },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null)
-                    Text("  ADD LIQUOR TYPE", fontWeight = FontWeight.Bold)
+                Button(onClick = { editorProfile = null; showEditor = true }, Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink), shape = RoundedCornerShape(12.dp)) {
+                    Icon(Icons.Default.Add, contentDescription = null); Text("  ADD LIQUOR TYPE", fontWeight = FontWeight.Bold)
                 }
 
                 if (selected != null) {
                     SectionTitle("CURRENT BOTTLE")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("WEIGHT UNIT", color = Muted, fontSize = 10.sp, letterSpacing = 1.sp)
                         FilterChip(selected = unit == "g", onClick = { unit = "g" }, label = { Text("Grams (g)") })
                         FilterChip(selected = unit == "kg", onClick = { unit = "kg" }, label = { Text("Kilograms (kg)") })
                     }
-                    OutlinedTextField(
-                        value = currentWeight,
-                        onValueChange = { currentWeight = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Current bottle weight (${unit})") },
-                        placeholder = { Text(if (unit == "g") "e.g. 537.5" else "e.g. 0.5375") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-                    )
-                    Text("Selected: ${selected.name}  ·  Full ${formatWeight(displayWeight(selected.fullWeightG, unit))} $unit  ·  Empty ${formatWeight(displayWeight(selected.emptyWeightG, unit))} $unit", color = Muted, fontSize = 12.sp)
+                    OutlinedTextField(currentWeight, { currentWeight = it }, Modifier.fillMaxWidth(), label = { Text("Current bottle weight ($unit)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
                     if (inputError != null) Text(inputError, color = ErrorRed, fontSize = 13.sp)
-                    if (calculation != null) ResultCard(selected, calculation, currentG!!)
-                    else if (currentWeight.isNotBlank() && inputError == null) Text("Enter the current bottle weight to see the calculation.", color = Muted, fontSize = 12.sp)
+                    if (calculation != null) {
+                        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(selected.name, color = Paper, fontWeight = FontWeight.SemiBold)
+                                Text("${formatWeight(calculation.shots)} shots remaining", color = Gold, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                                Text("Liquor ${formatWeight(calculation.liquorG)} g · ${formatWeight(calculation.percent)}% of bottle", color = Muted)
+                            }
+                        }
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(onClick = { editorProfile = selected; showEditor = true }, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp)); Text("  EDIT")
-                        }
-                        OutlinedButton(onClick = { pendingDelete = selected }, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(18.dp)); Text("  DELETE")
-                        }
+                        OutlinedButton(onClick = { editorProfile = selected; showEditor = true }, Modifier.weight(1f)) { Icon(Icons.Default.Edit, null, Modifier.size(18.dp)); Text(" EDIT") }
+                        OutlinedButton(onClick = { pendingDelete = selected }, Modifier.weight(1f)) { Icon(Icons.Default.Delete, null, Modifier.size(18.dp)); Text(" DELETE") }
                     }
                 } else {
                     Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(14.dp)) {
                         Column(Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Icon(Icons.Default.Scale, contentDescription = null, tint = Gold, modifier = Modifier.size(30.dp))
                             Text("Choose a saved liquor type", color = Paper, fontWeight = FontWeight.Bold)
-                            Text("Its saved bottle measurements load automatically for the calculator.", color = Muted, fontSize = 12.sp)
+                            Text("Saved measurements are shared with your other devices.", color = Muted, fontSize = 12.sp)
                         }
                     }
                 }
@@ -214,8 +270,9 @@ private fun PourCountApp() {
     }
 
     if (showEditor) {
-        ProfileEditorDialog(profile = editorProfile, existing = profiles, onDismiss = { showEditor = false }) { updated ->
+        ProfileEditorDialog(editorProfile, profiles, { showEditor = false }) { updated ->
             profiles = if (editorProfile == null) profiles + updated else profiles.map { if (it.id == updated.id) updated else it }
+            SharedProfileSync(context).save(updated) { syncMessage = it }
             selectedId = updated.id
             currentWeight = ""
             showEditor = false
@@ -225,10 +282,11 @@ private fun PourCountApp() {
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("Delete liquor type?") },
-            text = { Text("${toDelete.name} and its saved measurements will be removed from this device.") },
+            text = { Text("${toDelete.name} and its saved measurements will be removed from all devices.") },
             confirmButton = {
                 TextButton(onClick = {
                     profiles = profiles.filterNot { it.id == toDelete.id }
+                    SharedProfileSync(context).delete(toDelete) { syncMessage = it }
                     if (selectedId == toDelete.id) { selectedId = null; currentWeight = "" }
                     pendingDelete = null
                 }) { Text("DELETE", color = ErrorRed) }
@@ -239,44 +297,7 @@ private fun PourCountApp() {
 }
 
 @Composable
-private fun ResultCard(profile: LiquorProfile, result: Calculation, currentG: Double) {
-    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
-        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            Text("CALCULATOR PREVIEW", color = Gold, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 1.2.sp)
-            Text(profile.name, color = Paper, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            Text("SHOTS REMAINING", color = Muted, fontSize = 11.sp, letterSpacing = 1.sp)
-            Text(formatShots(result.shots), color = Gold, fontSize = 42.sp, fontWeight = FontWeight.Bold)
-            Text("Estimated remaining shots", color = Muted, fontSize = 12.sp)
-            Spacer(Modifier.height(2.dp))
-            MeasurementRow("Current bottle weight", "${formatWeight(currentG)} g")
-            MeasurementRow("Empty bottle weight", "${formatWeight(profile.emptyWeightG)} g")
-            MeasurementRow("Liquor remaining", "${formatWeight(result.liquorG)} g")
-            MeasurementRow("Shot weight", "${formatWeight(profile.shotWeightG)} g")
-            MeasurementRow("Bottle remaining", "${formatWeight(result.percent)}%")
-        }
-    }
-}
-
-@Composable
-private fun MeasurementRow(label: String, value: String) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, color = Muted, fontSize = 12.sp)
-        Text(value, color = Paper, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-    }
-}
-
-@Composable
-private fun SectionTitle(text: String) {
-    Text(text, color = Gold, fontWeight = FontWeight.Bold, fontSize = 11.sp, letterSpacing = 1.2.sp)
-}
-
-@Composable
-private fun ProfileEditorDialog(
-    profile: LiquorProfile?,
-    existing: List<LiquorProfile>,
-    onDismiss: () -> Unit,
-    onSave: (LiquorProfile) -> Unit
-) {
+private fun ProfileEditorDialog(profile: LiquorProfile?, existing: List<LiquorProfile>, onDismiss: () -> Unit, onSave: (LiquorProfile) -> Unit) {
     var name by remember(profile?.id) { mutableStateOf(profile?.name.orEmpty()) }
     var full by remember(profile?.id) { mutableStateOf(profile?.fullWeightG?.let(::formatWeight).orEmpty()) }
     var empty by remember(profile?.id) { mutableStateOf(profile?.emptyWeightG?.let(::formatWeight).orEmpty()) }
@@ -324,13 +345,13 @@ private fun ProfileEditorDialog(
     )
 }
 
+private const val PREFS = "pourcount_calculator"
+private const val KEY_MIGRATION_DONE = "firestore_migration_done"
 private fun parseNumber(value: String): Double? = value.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() }
-private fun displayWeight(grams: Double, unit: String): Double = if (unit == "kg") grams / 1000.0 else grams
 private fun formatWeight(value: Double): String = String.format(Locale.getDefault(), "%.2f", value)
-private fun formatShots(value: Double): String = String.format(Locale.getDefault(), "%.2f", value)
 
 private fun loadProfiles(context: Context): List<LiquorProfile> = try {
-    val raw = context.getSharedPreferences("pourcount_calculator", Context.MODE_PRIVATE).getString("profiles", "[]") ?: "[]"
+    val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("profiles", "[]") ?: "[]"
     val array = JSONArray(raw)
     (0 until array.length()).map { index ->
         val item = array.getJSONObject(index)
@@ -349,5 +370,5 @@ private fun saveProfiles(context: Context, profiles: List<LiquorProfile>) {
             put("shotWeightG", profile.shotWeightG)
         })
     }
-    context.getSharedPreferences("pourcount_calculator", Context.MODE_PRIVATE).edit().putString("profiles", array.toString()).apply()
+    context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("profiles", array.toString()).apply()
 }
