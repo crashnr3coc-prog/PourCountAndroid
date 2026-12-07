@@ -15,6 +15,10 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+        val useFirebaseEmulators = providers.gradleProperty("useFirebaseEmulators")
+            .map { it.toBoolean() }
+            .getOrElse(false)
+        buildConfigField("boolean", "USE_FIREBASE_EMULATORS", useFirebaseEmulators.toString())
     }
 
     compileOptions {
@@ -23,7 +27,10 @@ android {
     }
 
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
 }
 
 dependencies {

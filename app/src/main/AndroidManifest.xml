@@ -2,6 +2,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application
+        android:name=".PourCountApplication"
         android:allowBackup="true"
         android:label="PourCount"
         android:icon="@drawable/pourcount_icon"
