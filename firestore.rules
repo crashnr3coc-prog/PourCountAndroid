@@ -1,11 +1,21 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // PourCount signs users in anonymously. This permits app users to share
-    // profiles while rejecting unauthenticated requests. Any app user can edit
-    // this shared collection; use stronger identity-based rules if needed.
     match /liquorProfiles/{profileId} {
-      allow read, write: if request.auth != null;
+      // Collection queries must constrain ownerId to the signed-in UID.
+      allow read: if request.auth != null
+                  && resource.data.ownerId == request.auth.uid;
+
+      allow create: if request.auth != null
+                    && request.resource.data.ownerId == request.auth.uid;
+
+      // A document's owner cannot be changed by an update.
+      allow update: if request.auth != null
+                    && resource.data.ownerId == request.auth.uid
+                    && request.resource.data.ownerId == request.auth.uid;
+
+      allow delete: if request.auth != null
+                    && resource.data.ownerId == request.auth.uid;
     }
   }
 }
